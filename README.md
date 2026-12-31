@@ -18,6 +18,36 @@ No API key is stored in this repository; each user enters their own key on
 first launch (saved locally to `~/.config/gemini-dictate/config.toml` with
 `chmod 600`).
 
+![Gemini Dictate — Linux push-to-talk live dictation](assets/screenshot.png)
+
+---
+
+## How it works
+
+1. **Global push-to-talk listener (`XRecord`)** — runs quietly in the system
+   tray and listens for your chosen hold key (`Right Ctrl`, `Scroll Lock`,
+   `Pause`, or `F1–F12`) across all X11 apps without interfering with normal
+   typing.
+2. **Instant audio capture + WebSocket handshake** — the moment you press the
+   key, `parec` starts buffering 16 kHz mono PCM microphone audio locally while
+   a single temporary WebSocket opens to Google's **`gemini-transcribe-live-1`**
+   Live API (`BidiGenerateContent`).
+3. **300 ms tap guard** — if you release before 300 ms, the session aborts
+   silently with **zero** audio sent. Once held past 300 ms, `activityStart` is
+   sent and buffered + live 100 ms audio chunks stream to Google.
+4. **Live streaming transcript & direct typing (`XTest`)** — as Google returns
+   live `interimInputTranscription` updates, words appear in the Gemini Dictate
+   window and (with `Scroll Lock` / `Pause` / `F1–F12`) are typed directly into
+   your focused app at a human-like pace — **no clipboard copy, no `Ctrl+V`**.
+   Modifier keys (`Right Ctrl` / `Right Alt` / `Right Super`) preview in the
+   window while held and type the final text on release so held modifiers never
+   trigger app shortcuts.
+5. **Clean finish & zero-wipe merge** — releasing the key flushes remaining
+   audio, sends `activityEnd`, merges any final word corrections smoothly
+   (skipping cosmetic punctuation rewrites and anchoring on matching tail words
+   so your paragraph is never erased and retyped), logs usage/history locally,
+   and closes the WebSocket cleanly (`code 1000`). Nothing streams while idle.
+
 ---
 
 ## Quick start
