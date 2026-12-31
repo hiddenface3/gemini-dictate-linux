@@ -28,6 +28,7 @@ from gdictate.live import (  # noqa: E402
     build_setup,
     describe_exception,
     join_text,
+    redact_secrets,
 )
 from gdictate.desktop import LiveTyper, _sanitize_typeable, common_prefix_len, plan_final_merge, plan_live_merge  # noqa: E402
 from gdictate.usage import (  # noqa: E402
@@ -115,6 +116,8 @@ def test_usage_store():
     assert u.today_seconds() == 20.0 and u.sessions == 2
     u2 = UsageStore()
     assert u2.today_seconds() == 20.0 and u2.sessions == 2
+    assert (os.stat(config.usage_file()).st_mode & 0o777) == 0o600
+    assert (os.stat(config.data_dir()).st_mode & 0o777) == 0o700
     assert u2.remaining(1) == 40.0
     assert u2.remaining(0) == 0.0
     # Rollover when the stored date is from yesterday.
@@ -358,7 +361,14 @@ def test_error_messages():
         response = _FakeResp()
 
     assert _http_status_from_exc(_FakeV14Exc()) == 429
-    print("PASS friendly error descriptions")
+
+    # Secret redaction must scrub both query-string ?key=... and bare AIza... keys.
+    leaked = "Failed connecting to wss://host/ws?key=AIzaSySecret1234567890&alt=json"
+    scrubbed = describe_exception(OSError(leaked))
+    assert "AIzaSySecret1234567890" not in scrubbed, scrubbed
+    assert "key=REDACTED" in scrubbed, scrubbed
+    assert "AIzaSyBareKey987654321" not in redact_secrets("bad key AIzaSyBareKey987654321 here")
+    print("PASS friendly error descriptions and API key redaction")
 
 
 def main():

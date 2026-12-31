@@ -52,7 +52,7 @@ from .config import (  # noqa: E402
 )
 from .desktop import Desktop, LiveTyper  # noqa: E402
 from .hotkey import HotkeyListener  # noqa: E402
-from .live import LiveSession, test_connection  # noqa: E402
+from .live import LiveSession, redact_secrets, test_connection  # noqa: E402
 from .usage import (  # noqa: E402
     UsageStore,
     append_history,
@@ -484,7 +484,7 @@ class Controller:
             except Exception as exc:  # keep the UI alive on unexpected errors
                 traceback.print_exc()
                 try:
-                    self._set_status("error", f"Internal error: {exc}")
+                    self._set_status("error", f"Internal error: {redact_secrets(str(exc))}")
                 except Exception:
                     pass
             return False
@@ -539,7 +539,16 @@ class Controller:
     def _notify(self, title: str, body: str = "") -> None:
         try:
             subprocess.Popen(
-                ["notify-send", "-a", APP_TITLE, "-i", str(ICON_APP), title, body or ""],
+                [
+                    "notify-send",
+                    "-a",
+                    APP_TITLE,
+                    "-i",
+                    str(ICON_APP),
+                    "--",
+                    str(title),
+                    _markup_escape(redact_secrets(body or "")),
+                ],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
@@ -1309,7 +1318,13 @@ class Controller:
         try:
             result = fut.result()
         except Exception as exc:
-            result = {"ok": False, "aborted": False, "error": f"Unexpected error: {exc}", "duration_s": 0.0, "text": ""}
+            result = {
+                "ok": False,
+                "aborted": False,
+                "error": f"Unexpected error: {redact_secrets(str(exc))}",
+                "duration_s": 0.0,
+                "text": "",
+            }
 
         duration = float(result.get("duration_s") or 0.0)
         self._last_duration = duration
@@ -1375,7 +1390,7 @@ class Controller:
             return
 
         self._discard_live_text(live_gen, live_target)
-        error = str(result.get("error") or "Transcription failed.")
+        error = redact_secrets(str(result.get("error") or "Transcription failed."))
         self.render_transcript("", "", placeholder=error)
         self._set_status("error", error)
         self._notify("Dictation failed", error)

@@ -243,6 +243,30 @@ async def run_capture_failure(mock, url):
     print("PASS audio capture failure surfaces stderr error")
 
 
+async def run_noisy_stderr_no_deadlock(mock, url):
+    # Emit >128 KB to stderr while streaming PCM to ensure draining prevents pipe deadlock.
+    noisy_mic = [
+        sys.executable,
+        "-c",
+        "import sys, time\n"
+        "for _ in range(10):\n"
+        "    sys.stderr.write('W' * 16384 + '\\n')\n"
+        "    sys.stderr.flush()\n"
+        "    sys.stdout.buffer.write(b'\\x01\\x00' * 1600)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    time.sleep(0.02)\n",
+    ]
+    sess = LiveSession(api_key="test-key", url=url, capture_cmd=noisy_mic)
+    task = asyncio.create_task(sess.run())
+    await asyncio.sleep(0.15)
+    sess.set_go()
+    await asyncio.sleep(0.30)
+    sess.finish()
+    res = await asyncio.wait_for(task, timeout=5)
+    assert res["ok"] and res["text"] == "hello world", res
+    print("PASS noisy audio stderr (>128KB) drains without deadlocking")
+
+
 async def run_connection_test(mock, url):
     ok, msg = await test_connection("test-key", url=url)
     assert ok, msg
@@ -257,6 +281,7 @@ async def main():
         ("slow_setup", run_short_utterance_slow_handshake),
         ("multi_segment_timeout", run_multi_segment_timeout),
         ("happy", run_capture_failure),
+        ("happy", run_noisy_stderr_no_deadlock),
         ("auth_error", run_auth_error),
         ("interim_only", run_interim_only),
         ("drop_midstream", run_drop),

@@ -24,6 +24,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import time
 import urllib.parse
 
@@ -138,8 +139,20 @@ def _describe_http(status: int) -> str:
     return f"Connection rejected (HTTP {status})."
 
 
+_KEY_QUERY_RE = re.compile(r"([?&]key=)[^&\s\"'<>]+", re.IGNORECASE)
+_GOOGLE_KEY_RE = re.compile(r"AIza[0-9A-Za-z_\-]{10,}")
+
+
+def redact_secrets(text: str) -> str:
+    """Scrub API keys from any error string before showing or logging it."""
+    if not text:
+        return ""
+    out = _KEY_QUERY_RE.sub(r"\1REDACTED", str(text))
+    return _GOOGLE_KEY_RE.sub("[REDACTED_API_KEY]", out)
+
+
 def _describe_close(code: int, reason: str = "") -> str:
-    reason = (reason or "").strip()
+    reason = redact_secrets((reason or "").strip())
     detail = f": {reason}" if reason else ""
     if code in (1000, 1001, 1005):
         return "Connection closed."
@@ -160,7 +173,7 @@ def _error_from_frame(obj: dict) -> str:
     if isinstance(err, dict):
         code = err.get("code")
         status = str(err.get("status") or "").strip()
-        message = str(err.get("message") or "").strip()
+        message = redact_secrets(str(err.get("message") or "").strip())
         if code == 429 or status == "RESOURCE_EXHAUSTED":
             return (
                 "Rate limit or quota exceeded (429). Wait a bit before trying again, "
@@ -172,7 +185,7 @@ def _error_from_frame(obj: dict) -> str:
             return f"Model not found: {message or status}. Check the model name in Settings."
         parts = [p for p in (str(code) if code else "", status, message) if p]
         return "Service error: " + " — ".join(parts)
-    return f"Service error: {err}"
+    return f"Service error: {redact_secrets(str(err))}"
 
 
 def _http_status_from_exc(exc: BaseException) -> int:
@@ -197,7 +210,7 @@ def _close_info(exc: ConnectionClosed) -> tuple[int, str]:
 
 def describe_exception(exc: BaseException) -> str:
     if isinstance(exc, TranscribeError):
-        return str(exc)
+        return redact_secrets(str(exc))
     if InvalidStatusCode and isinstance(exc, InvalidStatusCode):
         return _describe_http(_http_status_from_exc(exc))
     if InvalidStatus and isinstance(exc, InvalidStatus):
@@ -210,8 +223,8 @@ def describe_exception(exc: BaseException) -> str:
     if isinstance(exc, InvalidHandshake):
         return "Could not establish a secure connection to Google. Check your internet connection."
     if isinstance(exc, OSError):
-        return f"Network error: {exc}"
-    return f"Connection failed: {exc}"
+        return f"Network error: {redact_secrets(str(exc))}"
+    return f"Connection failed: {redact_secrets(str(exc))}"
 
 
 # ------------------------------------------------------------------ live session
@@ -317,6 +330,27 @@ class LiveSession:
             await self.q.put(None)
             return
         self.proc = proc
+        stderr_chunks: list[bytes] = []
+
+        async def _drain_stderr() -> None:
+            if proc.stderr is None:
+                return
+            kept = 0
+            try:
+                while True:
+                    chunk = await proc.stderr.read(4096)
+                    if not chunk:
+                        break
+                    if kept < 512:
+                        take = chunk[: 512 - kept]
+                        stderr_chunks.append(take)
+                        kept += len(take)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+
+        stderr_task = asyncio.create_task(_drain_stderr())
         if self.finish_req or self.abort_req:
             self._terminate_capture()
         got_audio = False
@@ -341,6 +375,14 @@ class LiveSession:
             pass
         finally:
             await self._reap()
+            try:
+                await asyncio.wait_for(stderr_task, timeout=0.5)
+            except Exception:
+                stderr_task.cancel()
+                try:
+                    await asyncio.gather(stderr_task, return_exceptions=True)
+                except Exception:
+                    pass
             if (
                 not got_audio
                 and not self.finish_req
@@ -348,12 +390,10 @@ class LiveSession:
                 and proc.returncode not in (0, -15, -9, None)
             ):
                 err_detail = ""
-                try:
-                    if proc.stderr is not None:
-                        raw_err = await asyncio.wait_for(proc.stderr.read(512), timeout=0.5)
-                        err_detail = raw_err.decode("utf-8", errors="replace").strip().splitlines()[0]
-                except Exception:
-                    pass
+                if stderr_chunks:
+                    lines = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip().splitlines()
+                    if lines:
+                        err_detail = redact_secrets(lines[0])
                 self._capture_error = (
                     f"Audio capture failed: {err_detail}"
                     if err_detail

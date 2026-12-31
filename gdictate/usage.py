@@ -43,17 +43,31 @@ class UsageStore:
             self.sessions = 0
 
     def _save(self) -> None:
+        tmp = None
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.chmod(self.path.parent, 0o700)
+            except OSError:
+                pass
             fd, tmp = tempfile.mkstemp(prefix=".usage-", suffix=".json", dir=str(self.path.parent))
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(
                     {"date": self.date, "seconds": round(self.seconds, 2), "sessions": self.sessions},
                     fh,
                 )
             os.replace(tmp, self.path)
+            tmp = None
         except Exception:
-            pass
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def today_seconds(self) -> float:
         self._roll()
@@ -76,6 +90,10 @@ def append_history(text: str, duration_s: float, mode: str, language: str = "") 
     try:
         path = config.history_file()
         path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
         entry = {
             "ts": time.time(),
             "text": text,
@@ -83,12 +101,22 @@ def append_history(text: str, duration_s: float, mode: str, language: str = "") 
             "mode": mode,
             "language": language,
         }
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        # Create atomically with mode 0600 so transcripts are never world-readable.
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            os.chmod(path, 0o600)  # transcripts stay private to the user
-        except OSError:
-            pass
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                fd = -1
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
     except Exception:
         pass
 

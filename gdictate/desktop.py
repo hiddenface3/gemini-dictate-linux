@@ -14,7 +14,7 @@ import threading
 import time
 import unicodedata
 
-from Xlib import X, XK, display, protocol
+from Xlib import X, XK, Xatom, display, protocol
 from Xlib.ext import xtest
 
 
@@ -206,6 +206,35 @@ class Desktop:
         self.d.set_error_handler(lambda *args: None)  # ignore BadWindow etc.
         self.root = self.d.screen().root
         self._atom_active = self.d.intern_atom("_NET_ACTIVE_WINDOW")
+        self._atom_ts = self.d.intern_atom("_GDICTATE_TS")
+        self._ts_win = None
+        try:
+            self._ts_win = self.root.create_window(
+                0, 0, 1, 1, 0, 0, X.InputOnly, X.CopyFromParent,
+                event_mask=X.PropertyChangeMask,
+            )
+            self.d.sync()
+        except Exception:
+            self._ts_win = None
+
+    def _server_time(self) -> int:
+        """Obtain the current X11 server timestamp to avoid Muffin timestamp-0 warnings."""
+        if self._ts_win is None:
+            return X.CurrentTime
+        try:
+            self._ts_win.change_property(self._atom_ts, Xatom.STRING, 8, b"")
+            self.d.flush()
+            deadline = time.monotonic() + 0.15
+            while time.monotonic() < deadline:
+                if self.d.pending_events():
+                    ev = self.d.next_event()
+                    if getattr(ev, "type", 0) == X.PropertyNotify and getattr(ev, "atom", 0) == self._atom_ts:
+                        return int(ev.time)
+                else:
+                    time.sleep(0.002)
+        except Exception:
+            pass
+        return X.CurrentTime
 
     # ------------------------------------------------------------- active window
     def active_window(self) -> int:
@@ -232,18 +261,19 @@ class Desktop:
         if not wid:
             return False
         try:
+            ts = self._server_time()
             win = self.d.create_resource_object("window", int(wid))
             ev = protocol.event.ClientMessage(
                 window=win,
                 client_type=self._atom_active,
-                data=(32, [2, X.CurrentTime, 0, 0, 0]),
+                data=(32, [2, ts, 0, 0, 0]),
             )
             self.root.send_event(
                 ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask
             )
             self.d.sync()
             try:
-                win.set_input_focus(X.RevertToParent, X.CurrentTime)
+                win.set_input_focus(X.RevertToParent, ts)
                 self.d.sync()
             except Exception:
                 pass
@@ -252,6 +282,11 @@ class Desktop:
             return False
 
     def close(self) -> None:
+        try:
+            if self._ts_win is not None:
+                self._ts_win.destroy()
+        except Exception:
+            pass
         try:
             self.d.close()
         except Exception:
@@ -292,6 +327,16 @@ class XTextTyper:
         self._spare = 0
         self._spare_orig: list[int] = [0, 0, 0, 0]
         self._remapped = False
+        self._scan_layout()
+
+    def refresh_layout(self) -> None:
+        """Re-read the active X11 keyboard mapping (handles OS layout switches)."""
+        self._restore_spare()
+        self._direct.clear()
+        self._kc_shift = self.d.keysym_to_keycode(XK.string_to_keysym("Shift_L")) or 0
+        self._kc_backspace = self.d.keysym_to_keycode(XK.string_to_keysym("BackSpace")) or 0
+        self._kc_return = self.d.keysym_to_keycode(XK.string_to_keysym("Return")) or 0
+        self._kc_tab = self.d.keysym_to_keycode(XK.string_to_keysym("Tab")) or 0
         self._scan_layout()
 
     def _scan_layout(self) -> None:
@@ -678,6 +723,11 @@ class LiveTyper(threading.Thread):
                 if gen != self._active_gen:
                     self._active_gen = gen
                     self._typed = ""
+                    if self._typer is not None:
+                        try:
+                            self._typer.refresh_layout()
+                        except Exception:
+                            pass
                 if kind == "update":
                     text = _sanitize_typeable(cmd[2])
                     cut, _ = plan_live_merge(self._typed, text)
