@@ -232,6 +232,11 @@ def autostart_enabled() -> bool:
 
 
 def _desktop_quote(path: str) -> str:
+    # Freedesktop Exec= forbids unnecessary quotes around the executable path:
+    # GLib's find_program_in_path() treats literal quotes in argv[0] as part of
+    # the filename and fails to launch the desktop entry.
+    if not any(ch in path for ch in ' \t\n"\'\\$`<>~|&;()*?#'):
+        return path
     return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 

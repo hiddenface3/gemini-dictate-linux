@@ -31,6 +31,10 @@ def common_prefix_len(a: str, b: str) -> int:
 
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 
+# Never erase more than this many characters of already-typed text just because
+# Gemini tweaked an early word or punctuation mark in a long paragraph.
+MAX_REWRITE_TAIL = 45
+
 
 def _sanitize_typeable(text: str) -> str:
     """Strip non-typeable control characters so `_typed` matches on-screen length."""
@@ -42,20 +46,61 @@ def _sanitize_typeable(text: str) -> str:
     )
 
 
+def _find_tail_anchor(
+    t_words: list[re.Match[str]],
+    f_words: list[re.Match[str]],
+    typed: str,
+) -> tuple[int, int] | None:
+    """Find the rightmost matching word sequence near the end of `typed` inside `final`.
+
+    Returns ``(t_end_idx, f_end_idx)`` (indices of the last matched word in
+    `t_words` and `f_words`) such that erasing after `t_words[t_end_idx]` deletes
+    at most ``MAX_REWRITE_TAIL`` characters.  Returns ``None`` if no reliable
+    anchor exists.
+    """
+    t_norm = [m.group(0).casefold() for m in t_words]
+    f_norm = [m.group(0).casefold() for m in f_words]
+    n_t = len(t_norm)
+    n_f = len(f_norm)
+    if n_t == 0 or n_f == 0:
+        return None
+
+    # Try 3-word, 2-word, then 1-word (only when very close to end) anchors
+    # scanning backwards from the end of `typed` within MAX_REWRITE_TAIL.
+    for span in (3, 2, 1):
+        if n_t < span or n_f < span:
+            continue
+        min_t_end = n_t - 1 if span == 1 else span - 1
+        for t_end in range(n_t - 1, min_t_end - 1, -1):
+            tail_chars = len(typed) - t_words[t_end].end()
+            if tail_chars > MAX_REWRITE_TAIL:
+                break
+            if span == 1 and len(t_norm[t_end]) < 4:
+                continue  # avoid anchoring on tiny words like "a" or "to"
+            needle = t_norm[t_end - span + 1 : t_end + 1]
+            # Search from the right side of `final` so repeated phrases match
+            # the latest occurrence rather than an earlier sentence.
+            for f_end in range(n_f - 1, span - 2, -1):
+                if f_norm[f_end - span + 1 : f_end + 1] == needle:
+                    return (t_end, f_end)
+    return None
+
+
 def plan_final_merge(typed: str, final: str) -> tuple[int, str]:
     """Plan how to turn live-typed `typed` text into the final transcript.
 
     Returns ``(cut, suffix)``: keep ``typed[:cut]``, then type ``suffix``.
     ``cut == len(typed)`` means nothing is deleted (append-only).
 
-    Gemini's interim hypotheses omit commas and other mid-sentence formatting
-    and occasionally use temporary word splits.  The final transcript then
-    adds punctuation (often near the very start) and sometimes trailing
-    words.  Rewriting the whole paragraph from the first comma would make the
-    text vanish and get retyped, so cosmetic differences (punctuation, case,
-    spacing) are skipped unless the words themselves changed.  When the words
-    really differ (a misheard word, a SMART rewrite, or the final transcript
-    missing text) only the tail from the first differing word is replaced.
+    Gemini's interim hypotheses omit commas/apostrophes and occasionally revise
+    a word near the start of a long sentence once more context arrives.
+    Rewriting the whole paragraph from an early comma or early word change would
+    make the entire text vanish and retype slowly, so:
+      * Cosmetic differences (punctuation, case, spacing) are skipped.
+      * Divergences near the recent tail (<= MAX_REWRITE_TAIL chars) are
+        corrected in place cleanly.
+      * Early divergences in long text anchor on the matching tail words so
+        already-typed text stays put and only new trailing words are appended.
     """
     if typed == final:
         return (len(typed), "")
@@ -63,6 +108,9 @@ def plan_final_merge(typed: str, final: str) -> tuple[int, str]:
         return (0, final)
     if not final:
         return (0, "")
+    if final.startswith(typed):
+        return (len(typed), final[len(typed):])
+
     t_words = list(_WORD_RE.finditer(typed))
     f_words = list(_WORD_RE.finditer(final))
     if not t_words:
@@ -82,22 +130,74 @@ def plan_final_merge(typed: str, final: str) -> tuple[int, str]:
             return (len(typed), suffix)
         # Same words, only punctuation/case/spacing differs.  Keep what is
         # already on screen; at most append final trailing punctuation.
-        if t_words:
+        t_tail = typed[t_words[-1].end():]
+        f_tail = final[f_words[-1].end():]
+        if f_tail and (not t_tail or f_tail.startswith(t_tail)) and len(f_tail) > len(t_tail):
+            return (len(typed), f_tail[len(t_tail):])
+        return (len(typed), "")
+
+    # The words diverged at index j.
+    cut = t_words[j].start()
+    delete_len = len(typed) - cut
+    if delete_len <= MAX_REWRITE_TAIL:
+        # Recent tail correction: replace cleanly from the first differing word.
+        if j < len(f_words):
+            suffix = final[f_words[j].start():]
+        else:
+            suffix = ""
+            while cut > 0 and typed[cut - 1].isspace():
+                cut -= 1
+        return (cut, suffix)
+
+    # Early divergence in a long utterance: anchor on the matching tail words
+    # instead of backspacing the entire paragraph.
+    anchor = _find_tail_anchor(t_words, f_words, typed)
+    if anchor is not None:
+        t_end, f_end = anchor
+        if t_end == len(t_words) - 1:
+            if f_end + 1 < len(f_words):
+                suffix = final[f_words[f_end + 1].start():]
+                if typed and not typed[-1].isspace() and suffix and not suffix[0].isspace():
+                    suffix = " " + suffix
+                return (len(typed), suffix)
             t_tail = typed[t_words[-1].end():]
-            f_tail = final[f_words[-1].end():]
+            f_tail = final[f_words[f_end].end():]
             if f_tail and (not t_tail or f_tail.startswith(t_tail)) and len(f_tail) > len(t_tail):
                 return (len(typed), f_tail[len(t_tail):])
+            return (len(typed), "")
+        # Replace only the short tail after the matched anchor word.
+        anchor_cut = t_words[t_end + 1].start()
+        if f_end + 1 < len(f_words):
+            return (anchor_cut, final[f_words[f_end + 1].start():])
+        while anchor_cut > 0 and typed[anchor_cut - 1].isspace():
+            anchor_cut -= 1
+        return (anchor_cut, "")
+
+    # No tail anchor found and erasing would wipe a long paragraph: leave
+    # already-typed text intact (the exact transcript stays in Gemini Dictate).
+    return (len(typed), "")
+
+
+def plan_live_merge(typed: str, text: str) -> tuple[int, str]:
+    """Plan an incremental live-typing edit while the user is still speaking.
+
+    Uses fast character-level append/tail-edit when only a small recent tail
+    changed (e.g. ``"hel"`` -> ``"hello"`` or ``"wrnog"`` -> ``"wrong"``), and
+    falls back to ``plan_final_merge`` so cosmetic punctuation/case changes or
+    early-word revisions never wipe the whole paragraph mid-speech.
+    """
+    if typed == text:
         return (len(typed), "")
-    # The words themselves diverged: replace the tail starting at the first
-    # differing word (preserving any shared prefix before it).
-    cut = t_words[j].start() if j < len(t_words) else len(typed)
-    if j < len(f_words):
-        suffix = final[f_words[j].start():]
-    else:
-        suffix = ""
-        while cut > 0 and typed[cut - 1].isspace():
-            cut -= 1
-    return (cut, suffix)
+    if not typed:
+        return (0, text)
+    if not text:
+        return (len(typed), "")  # never wipe live text on an empty interim
+    if text.startswith(typed):
+        return (len(typed), text[len(typed):])
+    n = common_prefix_len(typed, text)
+    if len(typed) - n <= 20:
+        return (n, text[n:])
+    return plan_final_merge(typed, text)
 
 
 class Desktop:
@@ -472,8 +572,8 @@ class LiveTyper(threading.Thread):
             return True
 
         abort = self._make_abort(expected_gen, target, honor_pending)
-        n = common_prefix_len(self._typed, text)
-        delete_n = len(self._typed) - n
+        cut, suffix = plan_live_merge(self._typed, text)
+        delete_n = len(self._typed) - cut
         if delete_n > 0:
             done = self._typer.backspace(delete_n, abort=abort)
             if done:
@@ -482,14 +582,14 @@ class LiveTyper(threading.Thread):
                 # Interrupted (new text arrived / focus moved): keep the exact
                 # state we now have and let the caller decide what to do next.
                 return True
-        suffix = text[n:]
         if suffix:
+            if len(self._typed) != cut:
+                cut = len(self._typed)
             typed = self._typer.type_text(suffix, abort=abort)
             if typed:
-                self._typed = self._typed[:n] + suffix[:typed]
+                self._typed = self._typed[:cut] + suffix[:typed]
             if typed < len(suffix):
                 return True
-        self._typed = text
         return True
 
     def _sync_final(self, target: int, text: str, expected_gen: int) -> bool:
@@ -580,7 +680,8 @@ class LiveTyper(threading.Thread):
                     self._typed = ""
                 if kind == "update":
                     text = _sanitize_typeable(cmd[2])
-                    if text != self._typed and not text.startswith(self._typed):
+                    cut, _ = plan_live_merge(self._typed, text)
+                    if cut < len(self._typed):
                         # A speculative correction that would need Backspaces.
                         # Interim hypotheses flicker, so give the newest one a
                         # moment to settle before touching already-typed text.
@@ -602,7 +703,8 @@ class LiveTyper(threading.Thread):
                                         break
                                     if nxt[0] == "update" and nxt[1] == gen:
                                         text = _sanitize_typeable(nxt[2])
-                                        if text == self._typed or text.startswith(self._typed):
+                                        cut, _ = plan_live_merge(self._typed, text)
+                                        if cut >= len(self._typed):
                                             break
                                         deadline = time.monotonic() + self.REVISION_SETTLE
                                     continue

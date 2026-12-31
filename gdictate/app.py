@@ -33,6 +33,12 @@ for _ind_ns in ("AyatanaAppIndicator3", "AppIndicator3"):
         continue
 
 from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango  # noqa: E402
+
+try:
+    gi.require_version("GdkX11", "3.0")
+    from gi.repository import GdkX11  # noqa: E402
+except Exception:
+    GdkX11 = None
 from Xlib import XK  # noqa: E402
 
 from . import APP_TITLE, DEFAULT_MODEL  # noqa: E402
@@ -134,6 +140,7 @@ class Controller:
         self._live_gen = 0
         self._live_target = 0
         self._typing_final = False
+        self._showing_window_until = 0.0
 
         self.win: Gtk.Window | None = None
         self.indicator = None
@@ -653,6 +660,7 @@ class Controller:
         self.win.set_titlebar(header)
 
         self.win.add(self.stack)
+        self.app.add_window(self.win)
         self.win.show_all()
         self.win.hide()
         try:
@@ -1069,7 +1077,7 @@ class Controller:
         return False
 
     def _on_window_state(self, _widget, event) -> bool:
-        if self.indicator is None:
+        if self.indicator is None or time.monotonic() < self._showing_window_until:
             return False
         try:
             if (event.changed_mask & Gdk.WindowState.ICONIFIED) and (
@@ -1081,6 +1089,8 @@ class Controller:
         return False
 
     def _hide_iconified(self) -> bool:
+        if time.monotonic() < self._showing_window_until:
+            return False
         try:
             self.win.hide()
         except Exception:
@@ -1090,9 +1100,23 @@ class Controller:
     def show_window(self) -> None:
         if self.win is None:
             return
-        self.win.show()
+        self._showing_window_until = time.monotonic() + 0.5
         self.win.deiconify()
-        self.win.present()
+        self.win.show()
+        ts = Gdk.CURRENT_TIME
+        try:
+            gdk_win = self.win.get_window()
+            if GdkX11 is not None and gdk_win is not None:
+                ts = GdkX11.x11_get_server_time(gdk_win)
+        except Exception:
+            ts = Gdk.CURRENT_TIME
+        self.win.present_with_time(ts)
+        try:
+            gdk_win = self.win.get_window()
+            if self.desktop is not None and gdk_win is not None:
+                self.desktop.activate_window(gdk_win.get_xid())
+        except Exception:
+            pass
 
     def show_settings(self) -> None:
         self.show_window()
@@ -1265,7 +1289,11 @@ class Controller:
         self._session_committed = cumulative
         self._session_interim = ""
         self.render_transcript(self._session_committed, "")
-        self._push_live_text()
+        # While finalizing (key already released), wait for _on_session_done()
+        # to run finish() -> _sync_final() instead of queueing an interim update
+        # that could race ahead and rewrite punctuation.
+        if self.state != "finalizing":
+            self._push_live_text()
 
     def _on_session_done(self, sess: LiveSession, fut) -> None:
         if sess is not self.session:

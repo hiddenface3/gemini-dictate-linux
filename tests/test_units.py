@@ -29,7 +29,7 @@ from gdictate.live import (  # noqa: E402
     describe_exception,
     join_text,
 )
-from gdictate.desktop import LiveTyper, _sanitize_typeable, common_prefix_len, plan_final_merge  # noqa: E402
+from gdictate.desktop import LiveTyper, _sanitize_typeable, common_prefix_len, plan_final_merge, plan_live_merge  # noqa: E402
 from gdictate.usage import (  # noqa: E402
     UsageStore,
     append_history,
@@ -78,6 +78,10 @@ def test_config_roundtrip_and_permissions():
     # Corrupt file must not crash startup.
     config.config_file().write_text("not toml [[[")
     assert config.Config.load().hotkey == "Control_R"
+    # Desktop Exec quoting must leave plain executables unquoted (for Cinnamon/GLib)
+    # while still quoting paths containing spaces.
+    assert config._desktop_quote("/usr/bin/python3") == "/usr/bin/python3"
+    assert config._desktop_quote("/tmp/LOCAL DICTATION/dictate.py") == '"/tmp/LOCAL DICTATION/dictate.py"'
     print("PASS config roundtrip, escaping, permissions and validation")
 
 
@@ -211,7 +215,28 @@ def test_final_merge_avoids_cosmetic_rewrites():
     # Punctuation-only typed text is replaced cleanly instead of left dangling.
     assert plan_final_merge("...", "hello") == (0, "hello")
     assert _sanitize_typeable("hello\r\nworld\x07!") == "hello\nworld!"
-    print("PASS final merge edge cases and control-char sanitization")
+
+    # Early-word revision in a long paragraph must NOT erase the whole paragraph:
+    # anchor on the matching tail and only append trailing words.
+    long_typed = (
+        "Is it because Gemini is trying to fix my previous mistake in the "
+        "sentence that I am saying right now in this chat box"
+    )
+    long_final = (
+        "Is it because the Gemini is trying to fix my previous mistake in the "
+        "sentence that I'm saying right now in this chat box or what?"
+    )
+    cut, suffix = plan_final_merge(long_typed, long_final)
+    assert cut == len(long_typed), (cut, len(long_typed), suffix)
+    assert suffix == " or what?", repr(suffix)
+
+    # Live merge during speech: append-only growth, tiny tail typo fix, and
+    # zero wipe on early comma or early word change.
+    assert plan_live_merge("hel", "hello") == (3, "lo")
+    assert plan_live_merge("hello wrnog", "hello wrong") == (8, "ong")
+    live_cut, live_suf = plan_live_merge(long_typed, long_final)
+    assert live_cut == len(long_typed) and live_suf == " or what?"
+    print("PASS final/live merge edge cases, tail anchoring and control-char sanitization")
 
 
 class _FakeTyper:
