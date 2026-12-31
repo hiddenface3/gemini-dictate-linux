@@ -1,0 +1,631 @@
+"""X11 helpers: active window tracking, window activation and live typing of
+the transcript directly into the focused window via XTest.
+
+The app never copies the transcript to the clipboard and never sends Ctrl+V;
+text reaches the target window only as ordinary typed keystrokes.  Keystrokes
+are paced like human typing so input methods (IBus), WebKitGTK/Chromium-based
+editors and Electron apps keep the characters in order.
+"""
+
+from __future__ import annotations
+
+import re
+import threading
+import time
+import unicodedata
+
+from Xlib import X, XK, display, protocol
+from Xlib.ext import xtest
+
+
+def common_prefix_len(a: str, b: str) -> int:
+    """Length of the common prefix of a and b, never splitting a combining sequence."""
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    while 0 < i < len(b) and unicodedata.combining(b[i]):
+        i -= 1
+    return i
+
+
+_WORD_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def _sanitize_typeable(text: str) -> str:
+    """Strip non-typeable control characters so `_typed` matches on-screen length."""
+    if not text:
+        return ""
+    return "".join(
+        ch for ch in text
+        if ch in ("\n", "\t") or (ord(ch) >= 0x20 and not (0x7F <= ord(ch) < 0xA0))
+    )
+
+
+def plan_final_merge(typed: str, final: str) -> tuple[int, str]:
+    """Plan how to turn live-typed `typed` text into the final transcript.
+
+    Returns ``(cut, suffix)``: keep ``typed[:cut]``, then type ``suffix``.
+    ``cut == len(typed)`` means nothing is deleted (append-only).
+
+    Gemini's interim hypotheses omit commas and other mid-sentence formatting
+    and occasionally use temporary word splits.  The final transcript then
+    adds punctuation (often near the very start) and sometimes trailing
+    words.  Rewriting the whole paragraph from the first comma would make the
+    text vanish and get retyped, so cosmetic differences (punctuation, case,
+    spacing) are skipped unless the words themselves changed.  When the words
+    really differ (a misheard word, a SMART rewrite, or the final transcript
+    missing text) only the tail from the first differing word is replaced.
+    """
+    if typed == final:
+        return (len(typed), "")
+    if not typed:
+        return (0, final)
+    if not final:
+        return (0, "")
+    t_words = list(_WORD_RE.finditer(typed))
+    f_words = list(_WORD_RE.finditer(final))
+    if not t_words:
+        return (0, final)
+    j = 0
+    while j < len(t_words) and j < len(f_words):
+        if t_words[j].group(0).casefold() != f_words[j].group(0).casefold():
+            break
+        j += 1
+    if j == len(t_words):
+        if j < len(f_words):
+            # All typed words match; the final transcript just has more words.
+            start = f_words[j].start()
+            suffix = final[start:]
+            if typed and not typed[-1].isspace() and suffix and not suffix[0].isspace():
+                suffix = " " + suffix
+            return (len(typed), suffix)
+        # Same words, only punctuation/case/spacing differs.  Keep what is
+        # already on screen; at most append final trailing punctuation.
+        if t_words:
+            t_tail = typed[t_words[-1].end():]
+            f_tail = final[f_words[-1].end():]
+            if f_tail and (not t_tail or f_tail.startswith(t_tail)) and len(f_tail) > len(t_tail):
+                return (len(typed), f_tail[len(t_tail):])
+        return (len(typed), "")
+    # The words themselves diverged: replace the tail starting at the first
+    # differing word (preserving any shared prefix before it).
+    cut = t_words[j].start() if j < len(t_words) else len(typed)
+    if j < len(f_words):
+        suffix = final[f_words[j].start():]
+    else:
+        suffix = ""
+        while cut > 0 and typed[cut - 1].isspace():
+            cut -= 1
+    return (cut, suffix)
+
+
+class Desktop:
+    def __init__(self) -> None:
+        self.d = display.Display()
+        self.d.set_error_handler(lambda *args: None)  # ignore BadWindow etc.
+        self.root = self.d.screen().root
+        self._atom_active = self.d.intern_atom("_NET_ACTIVE_WINDOW")
+
+    # ------------------------------------------------------------- active window
+    def active_window(self) -> int:
+        try:
+            prop = self.root.get_full_property(self._atom_active, X.AnyPropertyType)
+            if prop is not None and len(prop.value) >= 1:
+                return int(prop.value[0])
+        except Exception:
+            pass
+        return 0
+
+    def window_exists(self, wid: int) -> bool:
+        if not wid:
+            return False
+        try:
+            obj = self.d.create_resource_object("window", int(wid))
+            obj.get_attributes()
+            return True
+        except Exception:
+            return False
+
+    def activate_window(self, wid: int) -> bool:
+        """Ask the window manager (Muffin) to focus a window and also set input focus."""
+        if not wid:
+            return False
+        try:
+            win = self.d.create_resource_object("window", int(wid))
+            ev = protocol.event.ClientMessage(
+                window=win,
+                client_type=self._atom_active,
+                data=(32, [2, X.CurrentTime, 0, 0, 0]),
+            )
+            self.root.send_event(
+                ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask
+            )
+            self.d.sync()
+            try:
+                win.set_input_focus(X.RevertToParent, X.CurrentTime)
+                self.d.sync()
+            except Exception:
+                pass
+            return True
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        try:
+            self.d.close()
+        except Exception:
+            pass
+
+
+class XTextTyper:
+    """Type arbitrary text into whatever window has X input focus (XTest).
+
+    Printable ASCII from the current layout is sent through its normal keycode
+    (with Shift when needed).  Every other character is typed by temporarily
+    mapping an unused keycode to that character's Unicode keysym — the same
+    technique xdotool uses, so it works for any language.
+
+    Pacing matters more than raw speed: injecting keys every few milliseconds
+    makes IBus and browser/Electron editors reorder characters, drop Shift or
+    coalesce edits.  The pauses below are deliberately close to fast human
+    typing; the live-typing worker still keeps up with speech comfortably.
+    """
+
+    CHAR_PAUSE = 0.014        # gap after each character
+    KEY_HOLD = 0.004          # key down -> key up
+    SHIFT_PAUSE = 0.007       # settle time after Shift press and after Shift release
+    BACKSPACE_HOLD = 0.003    # Backspace down -> up
+    BACKSPACE_PAUSE = 0.007   # gap after each Backspace
+    UNICODE_SETTLE = 0.060    # let clients process MappingNotify
+    RESTORE_SETTLE = 0.025
+
+    def __init__(self, d: display.Display | None = None) -> None:
+        self._own_display = d is None
+        self.d = d or display.Display()
+        self.d.set_error_handler(lambda *args: None)
+        self._kc_shift = self.d.keysym_to_keycode(XK.string_to_keysym("Shift_L")) or 0
+        self._kc_backspace = self.d.keysym_to_keycode(XK.string_to_keysym("BackSpace")) or 0
+        self._kc_return = self.d.keysym_to_keycode(XK.string_to_keysym("Return")) or 0
+        self._kc_tab = self.d.keysym_to_keycode(XK.string_to_keysym("Tab")) or 0
+        self._direct: dict[str, tuple[int, bool]] = {}
+        self._spare = 0
+        self._spare_orig: list[int] = [0, 0, 0, 0]
+        self._remapped = False
+        self._scan_layout()
+
+    def _scan_layout(self) -> None:
+        try:
+            mapping = self.d.get_keyboard_mapping(8, 248)
+        except Exception:
+            mapping = []
+        spare_candidates: list[int] = []
+        for idx, syms in enumerate(mapping):
+            kc = 8 + idx
+            ints = [int(s) for s in syms]
+            if not ints or all(s == 0 for s in ints):
+                if kc >= 9:  # keycode 8 is reserved for odd layouts
+                    spare_candidates.append(kc)
+                continue
+            for level, sym in enumerate(ints[:2]):
+                if 0x20 <= sym <= 0x7E:
+                    ch = chr(sym)
+                    prev = self._direct.get(ch)
+                    if prev is None or (prev[1] and level == 0):
+                        self._direct[ch] = (kc, level == 1)
+        if spare_candidates:
+            self._spare = spare_candidates[-1]
+        else:
+            self._spare = 248
+        try:
+            orig = self.d.get_keyboard_mapping(self._spare, 1)
+            self._spare_orig = [int(s) for s in orig[0]][:4] if orig else [0, 0, 0, 0]
+            while len(self._spare_orig) < 4:
+                self._spare_orig.append(0)
+        except Exception:
+            self._spare_orig = [0, 0, 0, 0]
+
+    # ------------------------------------------------------------------ helpers
+    def _key(self, kc: int, shift: bool = False, pause: float | None = None) -> None:
+        """Send one complete keystroke (with Shift if needed), then pause."""
+        if not kc:
+            return
+        pause = self.CHAR_PAUSE if pause is None else pause
+        if shift and self._kc_shift:
+            self.d.xtest_fake_input(X.KeyPress, self._kc_shift)
+            self.d.sync()
+            if self.SHIFT_PAUSE:
+                time.sleep(self.SHIFT_PAUSE)
+        self.d.xtest_fake_input(X.KeyPress, kc)
+        self.d.sync()
+        if self.KEY_HOLD:
+            time.sleep(self.KEY_HOLD)
+        self.d.xtest_fake_input(X.KeyRelease, kc)
+        self.d.sync()
+        if shift and self._kc_shift:
+            if self.SHIFT_PAUSE:
+                time.sleep(self.SHIFT_PAUSE)
+            self.d.xtest_fake_input(X.KeyRelease, self._kc_shift)
+            self.d.sync()
+        if pause:
+            time.sleep(pause)
+
+    def _type_unicode(self, ch: str) -> None:
+        cp = ord(ch)
+        keysym = cp if cp < 0x100 else (0x01000000 | cp)
+        syms = [keysym, keysym, keysym, keysym]
+        self.d.change_keyboard_mapping(self._spare, [syms])
+        self.d.sync()
+        self._remapped = True
+        # Give clients (and IBus) time to process the MappingNotify.
+        time.sleep(self.UNICODE_SETTLE)
+        self._key(self._spare)
+
+    def _restore_spare(self) -> None:
+        if not self._remapped:
+            return
+        try:
+            self.d.change_keyboard_mapping(self._spare, [self._spare_orig])
+            self.d.sync()
+            time.sleep(self.RESTORE_SETTLE)
+        except Exception:
+            pass
+        self._remapped = False
+
+    # -------------------------------------------------------------------- public
+    def type_text(self, text: str, abort=None) -> int:
+        """Type `text`; returns how many leading characters were actually sent.
+
+        `abort` is polled between characters; if it returns True the remaining
+        characters are skipped (the current key press is always completed so a
+        modifier is never left stuck down).
+        """
+        typed = 0
+        try:
+            for ch in text:
+                if abort is not None and abort():
+                    break
+                if ch == "\n":
+                    self._key(self._kc_return)
+                elif ch == "\t":
+                    self._key(self._kc_tab)
+                else:
+                    mapped = self._direct.get(ch)
+                    if mapped is not None:
+                        self._key(mapped[0], shift=mapped[1])
+                    elif ord(ch) >= 0x20 and not (0x7F <= ord(ch) < 0xA0):
+                        if not self._spare:
+                            continue
+                        self._type_unicode(ch)
+                    else:
+                        continue
+                typed += 1
+        finally:
+            self._restore_spare()
+        return typed
+
+    def backspace(self, count: int, abort=None) -> int:
+        """Send up to `count` Backspace keystrokes; returns how many were sent."""
+        if not self._kc_backspace or count <= 0:
+            return 0
+        sent = 0
+        for _ in range(count):
+            if abort is not None and abort():
+                break
+            self.d.xtest_fake_input(X.KeyPress, self._kc_backspace)
+            self.d.sync()
+            if self.BACKSPACE_HOLD:
+                time.sleep(self.BACKSPACE_HOLD)
+            self.d.xtest_fake_input(X.KeyRelease, self._kc_backspace)
+            self.d.sync()
+            if self.BACKSPACE_PAUSE:
+                time.sleep(self.BACKSPACE_PAUSE)
+            sent += 1
+        return sent
+
+    def close(self) -> None:
+        if self._own_display:
+            try:
+                self._restore_spare()
+                self.d.close()
+            except Exception:
+                pass
+
+
+class LiveTyper(threading.Thread):
+    """Worker thread that mirrors the live transcript into the target window.
+
+    The GTK thread posts "show this text now" updates; the worker computes the
+    smallest edit (Backspace over the changed tail + type the new suffix) and
+    sends it with paced XTest keystrokes — only while the original target
+    window still has focus, so words can never leak into a different
+    application.
+
+    A newer update (or the final text) interrupts an in-flight interim edit
+    between keystrokes: the worker records exactly what was typed and moves on
+    to the newest text instead of wasting time typing stale hypotheses.
+    """
+
+    REVISION_SETTLE = 0.35  # let speculative interim corrections settle first
+
+    def __init__(self) -> None:
+        super().__init__(name="live-typer", daemon=True)
+        self._cv = threading.Condition()
+        self._cmd: tuple | None = None
+        self._gen = 0
+        self._target = 0
+        self._active_gen = 0
+        self._typed = ""
+        self._stop = False
+        self._typer: XTextTyper | None = None
+        self._root = None
+        self._atom_active = None
+
+    # --------------------------------------------------------- GTK-thread API
+    def begin(self, target: int) -> int:
+        with self._cv:
+            self._gen += 1
+            self._cmd = None
+            self._target = int(target or 0)
+            return self._gen
+
+    def update(self, gen: int, text: str) -> None:
+        with self._cv:
+            if gen != self._gen:
+                return
+            if self._cmd is not None and self._cmd[0] == "finish":
+                return  # never drop / override the final text
+            self._cmd = ("update", gen, text)
+            self._cv.notify()
+
+    def finish(self, gen: int, target: int, text: str, on_done=None) -> None:
+        rejected = False
+        with self._cv:
+            if self._stop or gen != self._gen:
+                rejected = True
+            else:
+                self._cmd = ("finish", gen, int(target or 0), text, on_done)
+                self._cv.notify()
+        if rejected and on_done is not None:
+            try:
+                on_done(False, False, "cancelled")
+            except Exception:
+                pass
+
+    def cancel(self, gen: int | None = None) -> None:
+        dropped_done = None
+        with self._cv:
+            if gen is None or gen == self._gen:
+                if self._cmd is not None and self._cmd[0] == "finish":
+                    dropped_done = self._cmd[4]
+                self._gen += 1
+                self._cmd = None
+        if dropped_done is not None:
+            try:
+                dropped_done(False, False, "cancelled")
+            except Exception:
+                pass
+
+    def shutdown(self) -> None:
+        dropped_done = None
+        with self._cv:
+            self._stop = True
+            if self._cmd is not None and self._cmd[0] == "finish":
+                dropped_done = self._cmd[4]
+            self._cmd = None
+            self._cv.notify()
+        if dropped_done is not None:
+            try:
+                dropped_done(False, False, "shutdown")
+            except Exception:
+                pass
+
+    # ---------------------------------------------------------- worker thread
+    def _active_window(self) -> int:
+        try:
+            prop = self._root.get_full_property(self._atom_active, X.AnyPropertyType)
+            if prop is not None and len(prop.value) >= 1:
+                return int(prop.value[0])
+        except Exception:
+            pass
+        return 0
+
+    def _window_exists(self, wid: int) -> bool:
+        try:
+            obj = self._typer.d.create_resource_object("window", int(wid))
+            obj.get_attributes()
+            return True
+        except Exception:
+            return False
+
+    def _make_abort(self, gen: int, target: int, honor_pending: bool):
+        """Return an abort callback polled between keystrokes."""
+
+        def abort() -> bool:
+            with self._cv:
+                if self._stop or gen != self._gen:
+                    return True
+                if honor_pending and self._cmd is not None:
+                    return True
+            return self._active_window() != target
+
+        return abort
+
+    def _sync(self, target: int, text: str, expected_gen: int, honor_pending: bool = True) -> bool:
+        """Make the target window's text match `text`.
+
+        Returns False if the target is missing/not focused; True otherwise
+        (even if a newer update interrupted typing part-way, in which case
+        `self._typed` records exactly what is currently in the target).
+        """
+        if not target or self._typer is None:
+            return False
+        with self._cv:
+            if expected_gen != self._gen:
+                return False
+        if not self._window_exists(target):
+            return False
+        if self._active_window() != target:
+            return False
+        text = _sanitize_typeable(text)
+        if text == self._typed:
+            return True
+
+        abort = self._make_abort(expected_gen, target, honor_pending)
+        n = common_prefix_len(self._typed, text)
+        delete_n = len(self._typed) - n
+        if delete_n > 0:
+            done = self._typer.backspace(delete_n, abort=abort)
+            if done:
+                self._typed = self._typed[: len(self._typed) - done]
+            if done < delete_n:
+                # Interrupted (new text arrived / focus moved): keep the exact
+                # state we now have and let the caller decide what to do next.
+                return True
+        suffix = text[n:]
+        if suffix:
+            typed = self._typer.type_text(suffix, abort=abort)
+            if typed:
+                self._typed = self._typed[:n] + suffix[:typed]
+            if typed < len(suffix):
+                return True
+        self._typed = text
+        return True
+
+    def _sync_final(self, target: int, text: str, expected_gen: int) -> bool:
+        """Apply the final transcript with a minimum of visible rewriting."""
+        if not target or self._typer is None:
+            return False
+        with self._cv:
+            if expected_gen != self._gen:
+                return False
+        if not self._window_exists(target):
+            return False
+        if self._active_window() != target:
+            return False
+        text = _sanitize_typeable(text)
+        if text == self._typed:
+            return True
+        cut, suffix = plan_final_merge(self._typed, text)
+        abort = self._make_abort(expected_gen, target, False)
+        if cut < len(self._typed):
+            delete_n = len(self._typed) - cut
+            done = self._typer.backspace(delete_n, abort=abort)
+            if done:
+                self._typed = self._typed[: len(self._typed) - done]
+            if done < delete_n:
+                return False
+        if suffix:
+            if len(self._typed) != cut:
+                cut = len(self._typed)
+            typed = self._typer.type_text(suffix, abort=abort)
+            if typed:
+                self._typed = self._typed[:cut] + suffix[:typed]
+            if typed < len(suffix):
+                return False
+        return True
+
+    def _ensure_worker(self) -> None:
+        if self._typer is not None:
+            return
+        d = display.Display()
+        d.set_error_handler(lambda *args: None)
+        self._root = d.screen().root
+        self._atom_active = d.intern_atom("_NET_ACTIVE_WINDOW")
+        self._typer = XTextTyper(d)
+
+    def _do_finish(self, cmd: tuple) -> None:
+        _, gen, ftarget, text, on_done = cmd
+        error: str | None = None
+        synced = False
+        try:
+            synced = self._sync_final(ftarget, text, gen)
+            if not synced:
+                error = "target window is not focused"
+        except Exception as exc:
+            error = str(exc)
+        if on_done is not None:
+            try:
+                on_done(bool(self._typed), synced, error)
+            except Exception:
+                pass
+
+    def run(self) -> None:
+        while True:
+            with self._cv:
+                while self._cmd is None and not self._stop:
+                    self._cv.wait()
+                if self._stop:
+                    break
+                cmd = self._cmd
+                self._cmd = None
+                target = self._target
+            kind = cmd[0]
+            gen = cmd[1]
+            cancelled = False
+            with self._cv:
+                if gen != self._gen or self._stop:
+                    cancelled = True
+            if cancelled:
+                if kind == "finish" and cmd[4] is not None:
+                    try:
+                        cmd[4](bool(self._typed), False, "cancelled")
+                    except Exception:
+                        pass
+                continue  # superseded or cancelled before we got to it
+            try:
+                self._ensure_worker()
+                if gen != self._active_gen:
+                    self._active_gen = gen
+                    self._typed = ""
+                if kind == "update":
+                    text = _sanitize_typeable(cmd[2])
+                    if text != self._typed and not text.startswith(self._typed):
+                        # A speculative correction that would need Backspaces.
+                        # Interim hypotheses flicker, so give the newest one a
+                        # moment to settle before touching already-typed text.
+                        # Append-only growth still goes out immediately, and a
+                        # final transcript skips this wait entirely.
+                        deadline = time.monotonic() + self.REVISION_SETTLE
+                        superseded = False
+                        while True:
+                            with self._cv:
+                                if self._stop or gen != self._gen:
+                                    superseded = True
+                                    break
+                                if self._cmd is not None:
+                                    nxt = self._cmd
+                                    self._cmd = None
+                                    if nxt[0] == "finish":
+                                        cmd = nxt
+                                        kind = "finish"
+                                        break
+                                    if nxt[0] == "update" and nxt[1] == gen:
+                                        text = _sanitize_typeable(nxt[2])
+                                        if text == self._typed or text.startswith(self._typed):
+                                            break
+                                        deadline = time.monotonic() + self.REVISION_SETTLE
+                                    continue
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                self._cv.wait(min(remaining, 0.05))
+                        if superseded:
+                            continue
+                    if kind == "update":
+                        self._sync(target, text, gen, honor_pending=True)
+                    else:
+                        self._do_finish(cmd)
+                else:
+                    self._do_finish(cmd)
+            except Exception as exc:
+                if kind == "finish":
+                    on_done = cmd[4]
+                    if on_done is not None:
+                        try:
+                            on_done(bool(self._typed), False, str(exc))
+                        except Exception:
+                            pass
+                # A transient error must not kill the worker thread.
+        if self._typer is not None:
+            self._typer.close()

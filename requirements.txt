@@ -1,0 +1,5 @@
+# Pure-Python runtime dependencies for Gemini Dictate.
+# System packages (GTK 3, PyGObject, AyatanaAppIndicator3, parec, notify-send)
+# are installed automatically by install.sh.
+websockets>=10.4
+python-xlib>=0.33
